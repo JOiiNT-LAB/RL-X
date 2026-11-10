@@ -492,11 +492,18 @@ Start H2 PPO training with:
 ~/ros2_ws/src/RL/scripts/ppo_train.sh
 ```
 
+For SAC or FastTD3, use:
+
+```bash
+~/ros2_ws/src/RL/scripts/sac_train.sh
+~/ros2_ws/src/RL/scripts/fasttd3_train.sh
+```
+
 The script trains `ppo.flax_full_jit` on `H2JoystickFlatTerrain`, writes its
-console output to
-`RL-X/experiments/log/h2_ppo_out_and_err.txt`, and saves checkpoints as
-`latest.model` under the run's `experiments/runs/h2/h2/<run_name>/models/`
-directory.
+console output to `RL-X/experiments/log/h2_ppo_out_and_err.txt`, and saves
+checkpoints as `latest.model` under the run's
+`experiments/runs/h2/h2/<run_name>/models/` directory. SAC and FastTD3 use
+separate run directories (`runs/h2/sac` and `runs/h2/fasttd3`) and log files.
 
 Open the H2 model in its initial pose:
 
@@ -504,25 +511,43 @@ Open the H2 model in its initial pose:
 python ~/ros2_ws/src/RL/scripts/view_h2.py
 ```
 
-To run a trained PPO checkpoint, use the inference script. It selects the
-newest `latest.model` under `experiments/runs/h2/h2` if no checkpoint path is
-provided. The viewer opens by default; `--viewer no` runs one episode without a
-GUI and prints the episode return:
+To run a trained policy, use the matching inference script. Each selects the
+newest `latest.model` for its algorithm if no checkpoint path is provided. The
+viewer opens by default; `--viewer no` runs one episode without a GUI and
+prints the episode return:
 
 ```bash
 # Run the latest checkpoint with the MuJoCo viewer.
 ~/ros2_ws/src/RL/scripts/ppo_inference.sh --viewer yes
+~/ros2_ws/src/RL/scripts/sac_inference.sh --viewer yes
+~/ros2_ws/src/RL/scripts/fasttd3_inference.sh --viewer yes
 
 # Run a specific checkpoint without a GUI.
 ~/ros2_ws/src/RL/scripts/ppo_inference.sh \
 	runs/h2/h2/<run_name>/models/latest.model --viewer no
+~/ros2_ws/src/RL/scripts/sac_inference.sh \
+	runs/h2/sac/<run_name>/models/latest.model --viewer no
+~/ros2_ws/src/RL/scripts/fasttd3_inference.sh \
+	runs/h2/fasttd3/<run_name>/models/latest.model --viewer no
 ```
 
-`view_h2.py` can also be called directly with a checkpoint:
+The generic `view_h2.py` can also load checkpoints directly. Specify the
+algorithm because checkpoint formats and policy action processing differ:
 
 ```bash
 python ~/ros2_ws/src/RL/scripts/view_h2.py \
 	--checkpoint ~/ros2_ws/src/RL/RL-X/experiments/runs/h2/h2/<run_name>/models/latest.model \
+	--algorithm=ppo.flax_full_jit \
+	--viewer yes
+
+python ~/ros2_ws/src/RL/scripts/view_h2.py \
+	--checkpoint ~/ros2_ws/src/RL/RL-X/experiments/runs/h2/sac/<run_name>/models/latest.model \
+	--algorithm=sac.flax_full_jit \
+	--viewer yes
+
+python ~/ros2_ws/src/RL/scripts/view_h2.py \
+	--checkpoint ~/ros2_ws/src/RL/RL-X/experiments/runs/h2/fasttd3/<run_name>/models/latest.model \
+	--algorithm=fasttd3.flax_full_jit \
 	--viewer yes
 ```
 
