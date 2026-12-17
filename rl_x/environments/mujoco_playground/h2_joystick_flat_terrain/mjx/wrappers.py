@@ -14,17 +14,14 @@ class RLXInfo(gym.Wrapper):
         self.nr_envs = nr_envs
 
         h2_env = env.unwrapped
-        policy_joint_ids = h2_env._policy_joint_ids
-        lower_joint_limit, upper_joint_limit = h2_env.mj_model.jnt_range[1:][
-            policy_joint_ids
-        ].T
+        # Actions in [-1, 1] for all algorithms; the env maps them to default_pose + a * action_scale
         self.single_action_space = BoxSpace(
-            low=lower_joint_limit,
-            high=upper_joint_limit,
+            low=-jnp.ones(h2_env.action_size, dtype=jnp.float32),
+            high=jnp.ones(h2_env.action_size, dtype=jnp.float32),
             shape=(h2_env.action_size,),
             dtype=jnp.float32,
-            center=h2_env._default_pose,
-            scale=h2_env._config.action_scale,
+            center=jnp.zeros(h2_env.action_size, dtype=jnp.float32),
+            scale=jnp.ones(h2_env.action_size, dtype=jnp.float32),
         )
         self.single_observation_space = BoxSpace(
             low=-jnp.inf,
@@ -41,6 +38,9 @@ class RLXInfo(gym.Wrapper):
 
     @partial(jax.jit, static_argnums=(0, 2))
     def reset(self, key, eval_mode):
+        # Domain randomization needs one key per env
+        if key.shape[0] != self.nr_envs:
+            key = jax.random.split(key[0], self.nr_envs)
         env_state = self.env.reset(key)
         info = {
             "rollout/episode_return": jnp.zeros(self.nr_envs),

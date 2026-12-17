@@ -1,5 +1,6 @@
 import os
 import shutil
+import tempfile
 import json
 from copy import deepcopy
 import logging
@@ -440,11 +441,8 @@ class SAC:
 
 
     def load(config, train_env, eval_env, run_path, writer, explicitly_set_algorithm_params):
-        splitted_path = config.runner.load_model.split("/")
-        checkpoint_dir = os.path.abspath("/".join(splitted_path[:-1]))
-        checkpoint_file_name = splitted_path[-1]
-        shutil.unpack_archive(f"{checkpoint_dir}/{checkpoint_file_name}", f"{checkpoint_dir}/tmp", "zip")
-        checkpoint_dir = f"{checkpoint_dir}/tmp"
+        checkpoint_dir = tempfile.mkdtemp(prefix="rlx-checkpoint-")
+        shutil.unpack_archive(config.runner.load_model, checkpoint_dir, "zip")
 
         loaded_algorithm_config = json.load(open(f"{checkpoint_dir}/config_algorithm.json", "r"))
         for key, value in loaded_algorithm_config.items():

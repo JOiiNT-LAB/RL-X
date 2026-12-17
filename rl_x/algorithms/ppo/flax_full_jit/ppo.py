@@ -1,5 +1,6 @@
 import os
 import shutil
+import tempfile
 import json
 from copy import deepcopy
 import logging
@@ -51,6 +52,8 @@ class PPO:
         self.critic_coef = config.algorithm.critic_coef
         self.max_grad_norm = config.algorithm.max_grad_norm
         self.std_dev = config.algorithm.std_dev
+        self.enable_observation_normalization = config.algorithm.enable_observation_normalization
+        self.normalizer_epsilon = config.algorithm.normalizer_epsilon
         self.evaluation_and_save_frequency = config.algorithm.evaluation_and_save_frequency
         self.evaluation_active = config.algorithm.evaluation_active
         self.batch_size = config.environment.nr_envs * config.algorithm.nr_steps
@@ -105,12 +108,28 @@ class PPO:
             )
         )
 
+        if self.enable_observation_normalization:
+            self.observation_normalizer_state = {
+                "running_mean": jnp.zeros((1, self.os_shape[0])),
+                "running_var": jnp.ones((1, self.os_shape[0])),
+                "running_std_dev": jnp.ones((1, self.os_shape[0])),
+                "count": jnp.zeros(())
+            }
+        else:
+            self.observation_normalizer_state = {}
+
         if self.save_model:
             os.makedirs(self.save_path)
             self.latest_model_file_name = "latest.model"
             self.latest_model_checkpointer = orbax.checkpoint.PyTreeCheckpointer()
 
- 
+
+    def normalize_observation(self, observation, observation_normalizer_state):
+        if self.enable_observation_normalization:
+            return (observation - observation_normalizer_state["running_mean"]) / (observation_normalizer_state["running_std_dev"] + self.normalizer_epsilon)
+        return observation
+
+
     def train(self):
         def jitable_train_function(key, parallel_seed_id):
             key, reset_key = jax.random.split(key, 2)
@@ -119,25 +138,27 @@ class PPO:
 
             policy_state = self.policy_state
             critic_state = self.critic_state
+            observation_normalizer_state = self.observation_normalizer_state
 
             def multi_learning_and_eval_save_iteration(multi_learning_and_eval_save_iteration_carry, multi_learning_iteration_step):
-                policy_state, critic_state, env_state, key = multi_learning_and_eval_save_iteration_carry
+                policy_state, critic_state, observation_normalizer_state, env_state, key = multi_learning_and_eval_save_iteration_carry
 
                 def learning_iteration(learning_iteration_carry, learning_iteration_step):
-                    policy_state, critic_state, env_state, key = learning_iteration_carry
+                    policy_state, critic_state, observation_normalizer_state, env_state, key = learning_iteration_carry
 
                     # Acting
                     def single_rollout(single_rollout_carry, _):
-                        policy_state, critic_state, env_state, key = single_rollout_carry
+                        policy_state, critic_state, observation_normalizer_state, env_state, key = single_rollout_carry
 
                         key, subkey = jax.random.split(key)
                         observation = env_state.next_observation
-                        action_mean, action_logstd = self.policy.apply(policy_state.params, observation)
+                        normalized_observation = self.normalize_observation(observation, observation_normalizer_state)
+                        action_mean, action_logstd = self.policy.apply(policy_state.params, normalized_observation)
                         action_std = jnp.exp(action_logstd)
                         action = action_mean + action_std * jax.random.normal(subkey, shape=action_mean.shape)
                         log_prob = (-0.5 * ((action - action_mean) / action_std) ** 2 - 0.5 * jnp.log(2.0 * jnp.pi) - action_logstd).sum(1)
                         processed_action = self.get_processed_action(action)
-                        value = self.critic.apply(critic_state.params, observation).squeeze(-1)
+                        value = self.critic.apply(critic_state.params, normalized_observation).squeeze(-1)
 
                         env_state = self.train_env.step(env_state, processed_action)
                         transition = (observation, env_state.actual_next_observation, action, env_state.reward, value, env_state.terminated, log_prob, env_state.info)
@@ -150,11 +171,15 @@ class PPO:
                                     return self.train_env.render(env_state)
                                 env_state = jax.experimental.io_callback(render, env_state, env_state)
 
-                        return (policy_state, critic_state, env_state, key), transition
+                        return (policy_state, critic_state, observation_normalizer_state, env_state, key), transition
 
                     single_rollout_carry, batch = jax.lax.scan(single_rollout, learning_iteration_carry, None, self.nr_steps)
-                    policy_state, critic_state, env_state, key = single_rollout_carry
-                    states, next_states, actions, rewards, values, terminations, log_probs, infos = batch
+                    policy_state, critic_state, observation_normalizer_state, env_state, key = single_rollout_carry
+                    raw_states, raw_next_states, actions, rewards, values, terminations, log_probs, infos = batch
+
+                    # Rollout and update use the same statistics, updated after the update
+                    states = self.normalize_observation(raw_states, observation_normalizer_state)
+                    next_states = self.normalize_observation(raw_next_states, observation_normalizer_state)
 
 
                     # Calculating advantages and returns
@@ -264,6 +289,24 @@ class PPO:
                     optimization_metrics["v_value/explained_variance"] = 1 - jnp.var(returns - values) / (jnp.var(returns) + 1e-8)
                     optimization_metrics["policy/std_dev"] = jnp.mean(jnp.exp(policy_state.params["params"]["policy_logstd"]))
 
+                    if self.enable_observation_normalization:
+                        flat_raw_states = raw_states.reshape((-1,) + self.os_shape)
+                        batch_mean = jnp.mean(flat_raw_states, axis=0, keepdims=True)
+                        batch_var = jnp.var(flat_raw_states, axis=0, keepdims=True)
+                        batch_count = flat_raw_states.shape[0]
+                        new_count = observation_normalizer_state["count"] + batch_count
+                        delta = batch_mean - observation_normalizer_state["running_mean"]
+                        new_mean = observation_normalizer_state["running_mean"] + delta * batch_count / new_count
+                        m_a = observation_normalizer_state["running_var"] * observation_normalizer_state["count"]
+                        m_b = batch_var * batch_count
+                        m2 = m_a + m_b + jnp.square(delta) * observation_normalizer_state["count"] * batch_count / new_count
+                        observation_normalizer_state = {
+                            "running_mean": new_mean,
+                            "running_var": m2 / new_count,
+                            "running_std_dev": jnp.sqrt(m2 / new_count),
+                            "count": new_count
+                        }
+
 
                     # Logging
                     combined_metrics = {**infos, **optimization_metrics}
@@ -286,11 +329,11 @@ class PPO:
                     combined_learning_iteration_step = (multi_learning_iteration_step * self.nr_updates_per_multi_learning_iteration) + learning_iteration_step + 1
                     jax.debug.callback(callback, (combined_metrics, learning_iteration_step, combined_learning_iteration_step, parallel_seed_id))
                     
-                    return (policy_state, critic_state, env_state, key), None
+                    return (policy_state, critic_state, observation_normalizer_state, env_state, key), None
                     
                 key, subkey = jax.random.split(key)
-                learning_iteration_carry, _ = jax.lax.scan(learning_iteration, (policy_state, critic_state, env_state, subkey), jnp.arange(self.nr_updates_per_multi_learning_iteration))
-                policy_state, critic_state, env_state, key = learning_iteration_carry
+                learning_iteration_carry, _ = jax.lax.scan(learning_iteration, (policy_state, critic_state, observation_normalizer_state, env_state, subkey), jnp.arange(self.nr_updates_per_multi_learning_iteration))
+                policy_state, critic_state, observation_normalizer_state, env_state, key = learning_iteration_carry
 
 
                 # Evaluating
@@ -298,7 +341,7 @@ class PPO:
                     def single_eval_rollout(single_eval_rollout_carry, _):
                         policy_state, eval_env_state = single_eval_rollout_carry
 
-                        eval_action_mean, _ = self.policy.apply(policy_state.params, eval_env_state.next_observation)
+                        eval_action_mean, _ = self.policy.apply(policy_state.params, self.normalize_observation(eval_env_state.next_observation, observation_normalizer_state))
                         eval_action = eval_action_mean
                         eval_processed_action = self.get_processed_action(eval_action)
                         eval_env_state = self.eval_env.step(eval_env_state, eval_processed_action)
@@ -330,14 +373,14 @@ class PPO:
 
                 # Saving
                 if self.save_model:
-                    def save_with_check(policy_state, critic_state):
-                        self.save(policy_state, critic_state)
-                    jax.debug.callback(save_with_check, policy_state, critic_state)
+                    def save_with_check(policy_state, critic_state, observation_normalizer_state):
+                        self.save(policy_state, critic_state, observation_normalizer_state)
+                    jax.debug.callback(save_with_check, policy_state, critic_state, observation_normalizer_state)
 
                 
-                return (policy_state, critic_state, env_state, key), None
+                return (policy_state, critic_state, observation_normalizer_state, env_state, key), None
 
-            jax.lax.scan(multi_learning_and_eval_save_iteration, (policy_state, critic_state, env_state, key), jnp.arange(self.nr_multi_learning_and_eval_save_iterations))
+            jax.lax.scan(multi_learning_and_eval_save_iteration, (policy_state, critic_state, observation_normalizer_state, env_state, key), jnp.arange(self.nr_multi_learning_and_eval_save_iterations))
             
 
         self.key, subkey = jax.random.split(self.key)
@@ -379,11 +422,13 @@ class PPO:
             rlx_logger.info("└" + "─" * 31 + "┴" + "─" * 16 + "┘")
 
 
-    def save(self, policy_state, critic_state):
+    def save(self, policy_state, critic_state, observation_normalizer_state):
         checkpoint = {
             "policy": policy_state,
             "critic": critic_state
         }
+        if self.enable_observation_normalization:
+            checkpoint["observation_normalizer"] = observation_normalizer_state
         save_args = orbax_utils.save_args_from_target(checkpoint)
         self.latest_model_checkpointer.save(f"{self.save_path}/tmp", checkpoint, save_args=save_args)
         with open(f"{self.save_path}/tmp/config_algorithm.json", "w") as f:
@@ -397,11 +442,8 @@ class PPO:
     
 
     def load(config, train_env, eval_env, run_path, writer, explicitly_set_algorithm_params):
-        splitted_path = config.runner.load_model.split("/")
-        checkpoint_dir = os.path.abspath("/".join(splitted_path[:-1]))
-        checkpoint_file_name = splitted_path[-1]
-        shutil.unpack_archive(f"{checkpoint_dir}/{checkpoint_file_name}", f"{checkpoint_dir}/tmp", "zip")
-        checkpoint_dir = f"{checkpoint_dir}/tmp"
+        checkpoint_dir = tempfile.mkdtemp(prefix="rlx-checkpoint-")
+        shutil.unpack_archive(config.runner.load_model, checkpoint_dir, "zip")
         
         loaded_algorithm_config = json.load(open(f"{checkpoint_dir}/config_algorithm.json", "r"))
         for key, value in loaded_algorithm_config.items():
@@ -413,12 +455,16 @@ class PPO:
             "policy": model.policy_state,
             "critic": model.critic_state
         }
+        if model.enable_observation_normalization:
+            target["observation_normalizer"] = model.observation_normalizer_state
         restore_args = orbax_utils.restore_args_from_target(target)
         checkpointer = orbax.checkpoint.PyTreeCheckpointer()
         checkpoint = checkpointer.restore(checkpoint_dir, item=target, restore_args=restore_args)
 
         model.policy_state = checkpoint["policy"]
         model.critic_state = checkpoint["critic"]
+        if model.enable_observation_normalization:
+            model.observation_normalizer_state = checkpoint["observation_normalizer"]
 
         shutil.rmtree(checkpoint_dir)
 
@@ -431,7 +477,7 @@ class PPO:
         @jax.jit
         def rollout(env_state, key):
             # key, subkey = jax.random.split(key)
-            action_mean, action_logstd = self.policy.apply(self.policy_state.params, env_state.next_observation)
+            action_mean, action_logstd = self.policy.apply(self.policy_state.params, self.normalize_observation(env_state.next_observation, self.observation_normalizer_state))
             # action_std = jnp.exp(action_logstd)
             action = action_mean # + action_std * jax.random.normal(subkey, shape=action_mean.shape)
             processed_action = self.get_processed_action(action)
